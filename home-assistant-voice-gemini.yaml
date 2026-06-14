@@ -21,12 +21,12 @@ substitutions:
   # Set to DEBUG together with gemini_debug_logging for full ESPHome diagnostics.
   log_level: "INFO"
   # Wake word model compiled into the firmware. Change these before building OTA.
-  wake_word_model: custom_wake_words/dzefrej/manifest.json
-  wake_word_id: dzefrej
-  # Quantized probability cutoffs for the wake word sensitivity select.
-  wake_word_cutoff_slight: '253'    # 0.99 = v14 step 9000 strict mode, 87.3% recall, 0 FA/h
-  wake_word_cutoff_moderate: '250'  # 0.98 = 94.1% recall, 0.38 FA/h (recommended daily)
-  wake_word_cutoff_very: '247'      # 0.97 = ~94.1% recall, ~0.45 FA/h (poprzedni default)
+  wake_word_model: https://raw.githubusercontent.com/esphome/micro-wake-word-models/main/models/v2/okay_nabu.json
+  wake_word_id: okay_nabu
+  # Quantized probability cutoffs for okay_nabu stock model (v2)
+  wake_word_cutoff_slight: '217'    # ~0.85 — strict
+  wake_word_cutoff_moderate: '176'  # ~0.69 — daily recommended
+  wake_word_cutoff_very: '143'      # ~0.56 — permissive
   # Substitutions for audio files
   jack_connected_sound_file: https://github.com/esphome/home-assistant-voice-pe/raw/dev/sounds/jack_connected.flac
   jack_disconnected_sound_file: https://github.com/esphome/home-assistant-voice-pe/raw/dev/sounds/jack_disconnected.flac
