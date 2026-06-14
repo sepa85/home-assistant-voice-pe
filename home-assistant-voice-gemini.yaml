@@ -124,11 +124,13 @@ api:
     - script.execute: control_leds
   on_client_disconnected:
     - script.execute: control_leds
-  encryption:   # Klucz wstrzykuje dodatek ESPHome w HA. Przy flashu z CLI patrz README (Troubleshooting).
+  encryption:
+    key: !secret voice_pe_09baad_api_psk
 
 ota:
   - platform: esphome
     id: ota_esphome
+    password: !secret voice_pe_09baad_api_psk
 
 i2c:
   - id: internal_i2c
