@@ -5,6 +5,7 @@
 #include "freertos/task.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <utility>
 
@@ -13,6 +14,9 @@ namespace gemini_proxy {
 
 static const char *TAG = "gemini_proxy";
 static constexpr uint32_t RESPONSE_WAIT_TIMEOUT_MS = 45000;
+// Safety cap: if the announcement never reports drained (e.g. a response with no
+// audio), re-open the follow-up mic anyway after this long.
+static constexpr uint32_t FOLLOWUP_PLAYBACK_DRAIN_MAX_MS = 8000;
 static std::atomic<int> g_set_phase{-1};  // -1 = no change, >=0 = set voice_assistant_phase
 
 const char *GeminiProxy::state_name_(SessionState state) {
@@ -69,14 +73,49 @@ void GeminiProxy::setup() {
       size_t frame_count = data.size() / 8;  // stereo 32-bit frames
       std::vector<int16_t> mono(frame_count);
       const auto *samples = reinterpret_cast<const int32_t *>(data.data());
+      // continuous_mode streams the XMOS AEC-processed channel (1) so the mic can
+      // stay open during playback without hearing the assistant; legacy uses ch0.
+      const int mic_ch = this->continuous_.load() ? 1 : 0;
       for (size_t i = 0; i < frame_count; i++) {
-        mono[i] = static_cast<int16_t>(samples[i * 2] >> 16);  // channel 0 -> mono16
+        mono[i] = static_cast<int16_t>(samples[i * 2 + mic_ch] >> 16);
       }
       size_t bytes = mono.size() * sizeof(int16_t);
 
       // Always keep the rolling look-back buffer current (overwrites oldest).
       if (this->preroll_buffer_) {
         this->preroll_buffer_->write(mono.data(), bytes);
+      }
+
+      // Barge-in: while the response plays, watch for the user speaking over it.
+      // Detect on channel 1 — the XMOS AEC-processed channel (same one
+      // micro_wake_word uses to hear the wake word during playback) — so the
+      // assistant's own audio is cancelled and does not self-trigger. Channel 0
+      // (used for normal command streaming) still contains the echo.
+      if (this->barge_monitor_.load()) {
+        double s0 = 0.0, s1 = 0.0;
+        for (size_t i = 0; i < frame_count; i++) {
+          int16_t c0 = static_cast<int16_t>(samples[i * 2] >> 16);
+          int16_t c1 = static_cast<int16_t>(samples[i * 2 + 1] >> 16);
+          s0 += static_cast<double>(c0) * static_cast<double>(c0);
+          s1 += static_cast<double>(c1) * static_cast<double>(c1);
+        }
+        float rms0 = frame_count ? std::sqrt(s0 / frame_count) : 0.0f;
+        float rms1 = frame_count ? std::sqrt(s1 / frame_count) : 0.0f;
+        if (this->debug_logging_) {
+          uint32_t now = millis();
+          if (now - this->barge_last_log_ms_ > 700) {
+            this->barge_last_log_ms_ = now;
+            ESP_LOGW(TAG, "[diag] barge_rms ch0=%.0f ch1=%.0f thr=%.0f speech_ms=%u",
+                     rms0, rms1, this->barge_in_rms_threshold_, this->barge_speech_ms_);
+          }
+        }
+        if (rms1 >= this->barge_in_rms_threshold_) {
+          this->barge_speech_ms_ += static_cast<uint32_t>(frame_count * 1000 / 16000);
+          if (this->barge_speech_ms_ >= this->barge_in_sustain_ms_)
+            this->barge_detected_.store(true);
+        } else {
+          this->barge_speech_ms_ = 0;
+        }
       }
 
       // Only forward to the send buffer while actively streaming a session.
@@ -176,12 +215,97 @@ void GeminiProxy::loop() {
     this->log_state_("active_streaming", "ws_connected");
   }
 
+  // Continuous-mode capability negotiation: send HELLO once connected, then wait
+  // for HELLO_ACK; on timeout fall back to legacy (start mic on ch0 as before).
+  if (this->hello_pending_.exchange(false) && this->ws_connected_.load()) {
+    std::string hello = "{\"protocol_version\":1,\"supports_abort\":true,"
+                        "\"supports_response_id\":true,\"supports_pcm_out\":false,"
+                        "\"token\":\"" + this->ws_auth_token_ + "\"}";
+    this->send_binary_(MSG_HELLO, reinterpret_cast<const uint8_t *>(hello.data()), hello.size());
+    this->awaiting_hello_ack_.store(true);
+    this->hello_sent_ms_ = millis();
+    if (this->debug_logging_)
+      ESP_LOGW(TAG, "[diag] HELLO sent sid=%u", this->session_id_);
+  }
+  if (this->awaiting_hello_ack_.load() && millis() - this->hello_sent_ms_ > 1200) {
+    this->awaiting_hello_ack_.store(false);
+    this->continuous_.store(false);
+    ESP_LOGW(TAG, "No HELLO_ACK -> legacy mode sid=%u", this->session_id_);
+    this->start_mic_requested_.store(true);
+  }
+
   if (this->session_state_.load() == SessionState::WAITING_RESPONSE &&
       millis() - this->waiting_response_started_ms_ > RESPONSE_WAIT_TIMEOUT_MS) {
     this->log_state_("response_wait_timeout", "wait_45s");
     this->reset_session_(false, "response_wait_timeout");
     this->disconnect_requested_.store(true);
     g_set_phase.store(1);
+  }
+
+  // Multi-turn follow-up: re-open the mic for another command once the response
+  // playback has drained. Echo gate: wait until the media player stops
+  // announcing so the assistant's own audio isn't captured as the next command.
+  if (this->followup_requested_.load()) {
+    if (!this->ws_connected_.load()) {
+      this->followup_requested_.store(false);
+      this->followup_playback_seen_ = false;
+      this->barge_monitor_.store(false);
+      this->log_state_("followup_abort", "ws_lost");
+      this->reset_session_(false, "followup_ws_lost");
+      this->disconnect_requested_.store(true);
+      g_set_phase.store(1);
+    } else {
+      bool announcing = this->media_player_ != nullptr &&
+          this->media_player_->state == media_player::MediaPlayerState::MEDIA_PLAYER_STATE_ANNOUNCING;
+      if (announcing)
+        this->followup_playback_seen_ = true;
+
+      // Arm barge-in monitoring once the response has been playing for arm_delay
+      // (skips AEC-convergence transients right at playback start).
+      if (this->barge_in_enabled_ && !this->barge_monitor_.load() &&
+          this->response_started_ms_ != 0 &&
+          millis() - this->response_started_ms_ >= this->barge_in_arm_delay_ms_) {
+        if (this->mic_ != nullptr && !this->mic_->is_running())
+          this->mic_->start();
+        this->barge_speech_ms_ = 0;
+        this->barge_detected_.store(false);
+        this->barge_monitor_.store(true);
+        if (this->debug_logging_)
+          ESP_LOGW(TAG, "[diag] barge_monitor_armed sid=%u", this->session_id_);
+      }
+
+      bool barged = this->barge_in_enabled_ && this->barge_detected_.load();
+      bool expect_playback = this->response_started_ms_ != 0;
+      bool drained = !expect_playback || (this->followup_playback_seen_ && !announcing);
+      bool timed_out = millis() - this->followup_requested_ms_ > FOLLOWUP_PLAYBACK_DRAIN_MAX_MS;
+
+      if (barged) {
+        // User spoke over the response: stop playback and re-open the mic now.
+        this->barge_monitor_.store(false);
+        this->barge_detected_.store(false);
+        this->followup_requested_.store(false);
+        this->followup_playback_seen_ = false;
+        this->log_state_("barge_in_rearm", "user_spoke");
+        if (this->media_player_ != nullptr) {
+          this->media_player_->make_call()
+              .set_command(media_player::MediaPlayerCommand::MEDIA_PLAYER_COMMAND_STOP)
+              .set_announcement(true)
+              .perform();
+        }
+        // NOTE: do not prepend the look-back buffer here — it is channel-0 audio
+        // captured during playback (contains the assistant's echo). The command
+        // streams clean on channel 0 once playback has stopped.
+        this->start_mic_requested_.store(true);
+      } else if (drained || timed_out) {
+        this->barge_monitor_.store(false);
+        this->followup_requested_.store(false);
+        this->followup_playback_seen_ = false;
+        this->log_state_("followup_rearm", drained ? "drained" : "drain_timeout");
+        // Re-arm the mic via the existing start path (next loop sets STREAMING_MIC,
+        // resets the ring buffer, restarts the TX task, sets the listening LED).
+        this->start_mic_requested_.store(true);
+      }
+    }
   }
 
   size_t dropped = this->dropped_audio_bytes_.exchange(0);
@@ -226,6 +350,9 @@ void GeminiProxy::start() {
   this->play_audio_.store(false);
   this->stop_mic_requested_.store(false);
   this->capture_mode_ = false;
+  this->continuous_.store(false);
+  this->hello_pending_.store(false);
+  this->awaiting_hello_ack_.store(false);
   this->last_active_diag_ms_ = 0;
   this->last_logged_state_ = SessionState::CONNECTING;
   if (this->ring_buffer_) {
@@ -350,6 +477,9 @@ void GeminiProxy::reset_session_(bool close_socket, const char *reason) {
   this->log_state_("reset_session_begin", reason);
   this->session_state_.store(SessionState::IDLE);
   this->capture_mode_ = false;
+  this->continuous_.store(false);
+  this->hello_pending_.store(false);
+  this->awaiting_hello_ack_.store(false);
   this->start_mic_requested_.store(false);
   this->stop_mic_requested_.store(true);
   this->stop_audio_tx_task_(reason);
@@ -442,7 +572,8 @@ void GeminiProxy::audio_tx_task_(void *arg) {
   // word fired) so the proxy-saved input WAV begins with what actually
   // triggered detection. Gated on debug_logging_ so normal sessions are
   // unaffected.
-  if (self->debug_logging_ && !capture_active_at_start && self->preroll_buffer_ &&
+  bool prepend = self->prepend_preroll_.exchange(false);
+  if ((self->debug_logging_ || prepend) && !capture_active_at_start && self->preroll_buffer_ &&
       self->ws_connected_.load()) {
     uint8_t pbuf[1024];
     size_t pre_sent = 0;
@@ -484,7 +615,9 @@ void GeminiProxy::audio_tx_task_(void *arg) {
     }
 
     size_t available = self->ring_buffer_->available();
-    if (available < 2048) {
+    // Send sooner (~20ms = 640B) instead of waiting for 2048B (~64ms) so the first
+    // chunk reaches Gemini with less initial latency (audit re-2). Still <=1024/send.
+    if (available < 640) {
       if (++idle_loops >= 100) {
         idle_loops = 0;
         if (self->debug_logging_)
@@ -540,7 +673,13 @@ void GeminiProxy::ws_event_handler_(void *arg, esp_event_base_t event_base,
                  state_name_(self->session_state_.load()));
       self->ws_connected_.store(true);
       if (self->session_state_.load() == SessionState::CONNECTING) {
-        self->start_mic_requested_.store(true);
+        if (self->continuous_capable_ && !self->capture_mode_) {
+          // Negotiate first: loop() sends HELLO and waits for HELLO_ACK (with a
+          // timeout fallback to legacy). Do not start the mic yet.
+          self->hello_pending_.store(true);
+        } else {
+          self->start_mic_requested_.store(true);
+        }
       }
       break;
 
@@ -580,12 +719,41 @@ void GeminiProxy::on_ws_data_(const uint8_t *data, size_t len) {
     case MSG_AUDIO_OUT:
       break;  // Ignored — using HTTP streaming
 
+    case MSG_HELLO_ACK: {
+      // Gateway accepted continuous_v1 (or some other mode). Enable continuous and
+      // start the mic (which now streams ch1 continuously).
+      std::string payload;
+      if (len > 1)
+        payload.assign(reinterpret_cast<const char *>(data + 1), len - 1);
+      bool cont = payload.find("continuous_v1") != std::string::npos;
+      this->continuous_.store(cont);
+      this->awaiting_hello_ack_.store(false);
+      ESP_LOGI(TAG, "HELLO_ACK sid=%u continuous=%d", this->session_id_, cont);
+      this->start_mic_requested_.store(true);
+      break;
+    }
+
+    case MSG_STOP_PLAYBACK:  // 0x09 — native barge-in: stop playback now, keep mic
+      this->log_state_("stop_playback", "proxy_msg");
+      if (this->media_player_ != nullptr) {
+        this->media_player_->make_call()
+            .set_command(media_player::MediaPlayerCommand::MEDIA_PLAYER_COMMAND_STOP)
+            .set_announcement(true)
+            .perform();
+      }
+      if (this->continuous_.load())
+        g_set_phase.store(3);  // back to listening LED; mic stays on
+      break;
+
     case 0x04:  // MSG_STATE_LISTENING
       g_set_phase.store(3);  // listening — green spin
       break;
 
     case 0x05:  // MSG_STATE_THINKING
-      if (this->session_state_.load() == SessionState::STREAMING_MIC) {
+      if (this->continuous_.load()) {
+        // Continuous mode: LED only, the mic keeps streaming.
+        g_set_phase.store(4);
+      } else if (this->session_state_.load() == SessionState::STREAMING_MIC) {
         this->log_state_("state_thinking_before", "proxy_msg");
         this->waiting_response_started_ms_ = millis();
         this->session_state_.store(SessionState::WAITING_RESPONSE);
@@ -602,7 +770,10 @@ void GeminiProxy::on_ws_data_(const uint8_t *data, size_t len) {
 
     case MSG_RESPONSE_START: {
       this->log_state_("response_start_before", "proxy_msg");
-      this->session_state_.store(SessionState::RESPONDING);
+      // Continuous mode keeps STREAMING_MIC (mic + audio_tx stay alive during
+      // playback so the user can barge in); legacy switches to RESPONDING.
+      if (!this->continuous_.load())
+        this->session_state_.store(SessionState::RESPONDING);
       this->response_started_ms_ = millis();
 
       std::string http_url;
@@ -627,8 +798,22 @@ void GeminiProxy::on_ws_data_(const uint8_t *data, size_t len) {
       break;
     }
 
+    case MSG_FOLLOWUP_LISTEN: {
+      // Multi-turn: keep the session/WS open and re-open the mic for another
+      // command WITHOUT a wake word. We stay "running" (no reset, no disconnect)
+      // so the YAML wake-word re-arm (falling edge of is_running) and the media
+      // on_state idle-reset stay suppressed. The actual mic re-arm happens in
+      // loop() once announcement playback has drained (echo gate).
+      this->followup_requested_.store(true);
+      this->followup_requested_ms_ = millis();
+      this->followup_playback_seen_ = false;
+      this->log_state_("followup_listen", "proxy_msg");
+      break;
+    }
+
     case MSG_RESPONSE_END: {
       SessionState state_before_reset = this->session_state_.load();
+      this->followup_requested_.store(false);  // terminal end cancels any pending follow-up
       this->log_state_("response_end", "proxy_msg");
       this->reset_session_(false, "response_end");
       this->disconnect_requested_.store(true);

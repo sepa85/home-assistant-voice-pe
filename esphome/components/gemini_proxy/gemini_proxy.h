@@ -19,12 +19,17 @@ namespace gemini_proxy {
 // Protocol: ESP32→Proxy
 static const uint8_t MSG_AUDIO_IN = 0x01;
 static const uint8_t MSG_AUDIO_END = 0x02;
+static const uint8_t MSG_BARGE_IN = 0x03;
 static const uint8_t MSG_CAPTURE_START = 0x10;
+static const uint8_t MSG_HELLO = 0x11;  // capability negotiation (JSON)
 
 // Protocol: Proxy→ESP32
 static const uint8_t MSG_AUDIO_OUT = 0x01;
 static const uint8_t MSG_RESPONSE_END = 0x02;
 static const uint8_t MSG_RESPONSE_START = 0x06;
+static const uint8_t MSG_FOLLOWUP_LISTEN = 0x07;  // multi-turn: re-open mic, no wake word
+static const uint8_t MSG_HELLO_ACK = 0x08;        // negotiated capabilities (reply to HELLO)
+static const uint8_t MSG_STOP_PLAYBACK = 0x09;    // abort current playback now (continuous)
 
 enum class SessionState : uint8_t {
   IDLE = 0,
@@ -43,6 +48,16 @@ class GeminiProxy : public Component {
   void set_microphone(microphone::Microphone *mic) { this->mic_ = mic; }
   void set_media_player(media_player::MediaPlayer *mp) { this->media_player_ = mp; }
   void set_debug_logging(bool debug_logging) { this->debug_logging_ = debug_logging; }
+  void set_barge_in(bool enabled, uint32_t arm_delay_ms, float rms_threshold, uint32_t sustain_ms) {
+    this->barge_in_enabled_ = enabled;
+    this->barge_in_arm_delay_ms_ = arm_delay_ms;
+    this->barge_in_rms_threshold_ = rms_threshold;
+    this->barge_in_sustain_ms_ = sustain_ms;
+  }
+  void set_continuous(bool capable, const std::string &token) {
+    this->continuous_capable_ = capable;
+    this->ws_auth_token_ = token;
+  }
 
   /// Returns pending LED phase change, or -1 if none (for YAML interval polling)
   int consume_pending_phase();
@@ -89,6 +104,35 @@ class GeminiProxy : public Component {
   uint32_t waiting_response_started_ms_{0};
   uint32_t response_started_ms_{0};
   uint32_t session_id_{0};
+  // Multi-turn follow-up (Fase 2a): set from the WS thread when the proxy sends
+  // MSG_FOLLOWUP_LISTEN; consumed in loop() to re-arm the mic once playback has
+  // drained (echo gate). Inert unless the proxy opts in, so default behavior is
+  // unchanged.
+  std::atomic<bool> followup_requested_{false};
+  uint32_t followup_requested_ms_{0};
+  bool followup_playback_seen_{false};
+  // Barge-in (Fase 2b): during the follow-up playback-drain wait, monitor the
+  // (XMOS AEC-cleaned) mic for the user speaking over the response. On sustained
+  // speech, stop playback and re-open the mic immediately for a new turn.
+  bool barge_in_enabled_{true};
+  uint32_t barge_in_arm_delay_ms_{800};
+  float barge_in_rms_threshold_{1500.0f};
+  uint32_t barge_in_sustain_ms_{250};
+  std::atomic<bool> barge_monitor_{false};   // mic RMS watched for barge-in
+  std::atomic<bool> barge_detected_{false};  // sustained speech seen -> trigger
+  uint32_t barge_speech_ms_{0};              // accumulated speech time (mic-callback thread)
+  uint32_t barge_last_log_ms_{0};            // throttle for barge RMS diagnostics
+  std::atomic<bool> prepend_preroll_{false}; // next stream prepends look-back (recover barge-in onset)
+  // Full-duplex continuous conversation (Fase 2.7). continuous_capable_ (compile/
+  // config) = the firmware attempts HELLO; continuous_ (runtime) = the gateway
+  // acked continuous_v1. In continuous mode the mic streams ch1 (AEC) the whole
+  // time (incl. playback) and per-turn mic-stop / RESPONDING transitions are skipped.
+  bool continuous_capable_{false};
+  std::string ws_auth_token_;
+  std::atomic<bool> continuous_{false};
+  std::atomic<bool> hello_pending_{false};
+  std::atomic<bool> awaiting_hello_ack_{false};
+  uint32_t hello_sent_ms_{0};
   bool capture_mode_{false};
   std::string capture_sample_type_;
   uint32_t capture_duration_ms_{2000};

@@ -18,6 +18,12 @@ CONF_SPEAKER = "speaker"
 CONF_MEDIA_PLAYER = "media_player"
 CONF_PROXY_URL = "proxy_url"
 CONF_DEBUG_LOGGING = "debug_logging"
+CONF_BARGE_IN_ENABLED = "barge_in_enabled"
+CONF_BARGE_IN_ARM_DELAY_MS = "barge_in_arm_delay_ms"
+CONF_BARGE_IN_RMS_THRESHOLD = "barge_in_rms_threshold"
+CONF_BARGE_IN_SUSTAIN_MS = "barge_in_sustain_ms"
+CONF_CONTINUOUS_CAPABLE = "continuous_capable"
+CONF_WS_AUTH_TOKEN = "ws_auth_token"
 
 gemini_proxy_ns = cg.esphome_ns.namespace("gemini_proxy")
 GeminiProxy = gemini_proxy_ns.class_("GeminiProxy", cg.Component)
@@ -34,6 +40,12 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Required(CONF_MEDIA_PLAYER): cv.use_id(media_player.MediaPlayer),
         cv.Required(CONF_PROXY_URL): cv.string,
         cv.Optional(CONF_DEBUG_LOGGING, default=False): cv.boolean,
+        cv.Optional(CONF_BARGE_IN_ENABLED, default=True): cv.boolean,
+        cv.Optional(CONF_BARGE_IN_ARM_DELAY_MS, default=800): cv.positive_int,
+        cv.Optional(CONF_BARGE_IN_RMS_THRESHOLD, default=1500.0): cv.positive_float,
+        cv.Optional(CONF_BARGE_IN_SUSTAIN_MS, default=250): cv.positive_int,
+        cv.Optional(CONF_CONTINUOUS_CAPABLE, default=False): cv.boolean,
+        cv.Optional(CONF_WS_AUTH_TOKEN, default=""): cv.string,
     }
 ).extend(cv.COMPONENT_SCHEMA)
 
@@ -82,5 +94,15 @@ async def to_code(config):
 
     cg.add(var.set_proxy_url(config[CONF_PROXY_URL]))
     cg.add(var.set_debug_logging(config[CONF_DEBUG_LOGGING]))
+    cg.add(var.set_barge_in(
+        config[CONF_BARGE_IN_ENABLED],
+        config[CONF_BARGE_IN_ARM_DELAY_MS],
+        config[CONF_BARGE_IN_RMS_THRESHOLD],
+        config[CONF_BARGE_IN_SUSTAIN_MS],
+    ))
+    cg.add(var.set_continuous(
+        config[CONF_CONTINUOUS_CAPABLE],
+        config[CONF_WS_AUTH_TOKEN],
+    ))
 
     # esp_websocket_client is included in ESP-IDF SDK — no extra library needed

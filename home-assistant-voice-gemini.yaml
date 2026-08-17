@@ -27,6 +27,19 @@ substitutions:
   wake_word_cutoff_slight: '217'    # ~0.85 — strict
   wake_word_cutoff_moderate: '176'  # ~0.69 — daily recommended
   wake_word_cutoff_very: '143'      # ~0.56 — permissive
+  # Barge-in (Fase 2b): interrupt the assistant by talking over its response.
+  # Only active during the multi-turn follow-up window (needs followup_enabled
+  # on the proxy). Mic is XMOS AEC-cleaned, so the assistant's own audio is
+  # largely removed. Tune the RMS threshold up if it self-triggers.
+  barge_in_enabled: "true"
+  barge_in_arm_delay_ms: "800"    # ignore the first part of playback (AEC settle)
+  barge_in_rms_threshold: "1500"  # sustained mic energy that counts as the user
+  barge_in_sustain_ms: "250"      # how long above threshold before triggering
+  # Full-duplex native conversation (Fase 2.7). "false" = legacy turn-based (no
+  # HELLO, no added latency). Set "true" only together with the continuous_mode
+  # gateway add-on option. ws_auth_token must match the add-on's ws_auth_token.
+  continuous_capable: "true"
+  ws_auth_token: !secret gemini_ws_token
   # Substitutions for audio files
   jack_connected_sound_file: https://github.com/esphome/home-assistant-voice-pe/raw/dev/sounds/jack_connected.flac
   jack_disconnected_sound_file: https://github.com/esphome/home-assistant-voice-pe/raw/dev/sounds/jack_disconnected.flac
@@ -1845,6 +1858,12 @@ gemini_proxy:
   media_player: external_media_player
   proxy_url: !secret gemini_proxy_url
   debug_logging: ${gemini_debug_logging}
+  barge_in_enabled: ${barge_in_enabled}
+  barge_in_arm_delay_ms: ${barge_in_arm_delay_ms}
+  barge_in_rms_threshold: ${barge_in_rms_threshold}
+  barge_in_sustain_ms: ${barge_in_sustain_ms}
+  continuous_capable: ${continuous_capable}
+  ws_auth_token: ${ws_auth_token}
 
   # LED color changes handled by YAML callbacks only
 
